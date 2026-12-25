@@ -68,10 +68,9 @@ steps:
 
   - label: ":clapper: Start encode (detached)"
     command:
-      - python3 -m venv .venv
-      - . .venv/bin/activate
-      - pip install -q modal playwright
-      - python submit.py
+      - python3 -m pip --version || (apt-get update -qq && apt-get install -y -qq python3-pip)
+      - python3 -m pip install -q --break-system-packages modal playwright
+      - python3 submit.py
     secrets:
       - MODAL_TOKEN_ID
       - MODAL_TOKEN_SECRET
