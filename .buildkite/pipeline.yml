@@ -1,0 +1,81 @@
+steps:
+  - input: ":gear: Encode settings"
+    fields:
+      - text: "Links .txt URL"
+        key: "links-url"
+        default: "https://utfdtjcnbprlhkhsdovt.supabase.co/functions/v1/download-page/95089d70-54a5-43e0-ad64-5d42d1713e78"
+      - select: "Skip CRF test"
+        key: "skip-test"
+        default: "false"
+        options:
+          - {label: "Yes", value: "true"}
+          - {label: "No", value: "false"}
+      - text: "Target kb/s"
+        key: "target-kbps"
+        default: "1180"
+      - text: "CRF (used if test is skipped or fails)"
+        key: "crf"
+        default: "20"
+      - text: "Test CRFs"
+        key: "test-crfs"
+        default: "19,22,25"
+      - text: "Max rate (none = no cap)"
+        key: "maxrate"
+        default: "1180k"
+      - text: "Buffer size"
+        key: "bufsize"
+        default: "2400k"
+      - text: "Scale"
+        key: "scale"
+        default: "1280:720"
+      - select: "Preset"
+        key: "preset"
+        default: "none"
+        options:
+          - {label: "x265 default", value: "none"}
+          - {label: "ultrafast", value: "ultrafast"}
+          - {label: "superfast", value: "superfast"}
+          - {label: "veryfast", value: "veryfast"}
+          - {label: "faster", value: "faster"}
+          - {label: "fast", value: "fast"}
+          - {label: "medium", value: "medium"}
+          - {label: "slow", value: "slow"}
+          - {label: "slower", value: "slower"}
+          - {label: "veryslow", value: "veryslow"}
+      - text: "Limit (0 = all)"
+        key: "limit"
+        default: "0"
+      - text: "Volume tags (none = off)"
+        key: "tags"
+        default: "none"
+      - select: "Use server file names"
+        key: "prefer-server-name"
+        default: "true"
+        options:
+          - {label: "Yes", value: "true"}
+          - {label: "No", value: "false"}
+      - select: "Dates from encoded file"
+        key: "encoded-dates"
+        default: "true"
+        options:
+          - {label: "Yes", value: "true"}
+          - {label: "No", value: "false"}
+      - text: "Queue wait (seconds)"
+        key: "queue-grace"
+        default: "120"
+
+  - wait
+
+  - label: ":clapper: Start encode (detached)"
+    command:
+      - python3 -m venv .venv
+      - . .venv/bin/activate
+      - pip install -q modal playwright
+      - python submit.py
+    secrets:
+      - MODAL_TOKEN_ID
+      - MODAL_TOKEN_SECRET
+    # one submit at a time, so two builds can't both start a fresh run
+    concurrency: 1
+    concurrency_group: "modal-encode-submit"
+    timeout_in_minutes: 30
