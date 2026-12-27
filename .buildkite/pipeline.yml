@@ -25,6 +25,12 @@ steps:
       - text: "Buffer size"
         key: "bufsize"
         default: "2400k"
+      - select: "Keep English audio only"
+        key: "english-audio-only"
+        default: "false"
+        options:
+          - {label: "Yes", value: "true"}
+          - {label: "No", value: "false"}
       - text: "Scale"
         key: "scale"
         default: "1280:720"
