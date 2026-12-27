@@ -45,7 +45,7 @@ QUEUE_GRACE = env("QUEUE_GRACE", "120")
 ENGLISH_AUDIO_ONLY = flag("ENGLISH_AUDIO_ONLY", False)
 
 EXTS = {".mp4", ".mov", ".avi", ".mkv", ".flv", ".wmv", ".webm", ".mpeg", ".mpg"}
-HEARTBEAT = "status_batch/_heartbeat.txt"
+CALL_FILE = "status_batch/_call.id"        # id of the latest run, so we can ask Modal if it is alive
 vol = modal.Volume.from_name("videos", create_if_missing=True)
 
 
@@ -190,16 +190,30 @@ def put_bytes(data, remote):
 
 
 def is_running():
+    """Ask Modal about the last run. A timeout with no result means it is still going."""
     try:
-        ts, kind = b"".join(vol.read_file(HEARTBEAT)).decode().split("|")[:2]
-        return kind.strip() != "finished" and time.time() - float(ts) < 900
-    except Exception:
-        return False
+        call_id = b"".join(vol.read_file(CALL_FILE)).decode().strip()
+        modal.FunctionCall.from_id(call_id).get(timeout=0)
+    except Exception as e:
+        return "Timeout" in type(e).__name__
+    return False
+
+
+def check_script(text):
+    """Stop here, with the bad lines shown, rather than failing later on Modal."""
+    try:
+        compile(text, "script", "exec")
+    except SyntaxError as e:
+        lines = text.splitlines()
+        for n in range(max(1, (e.lineno or 1) - 2), min(len(lines), (e.lineno or 1) + 2) + 1):
+            print(f"{n:>4}: {lines[n - 1][:200]!r}")
+        sys.exit(f"The script at the links URL is broken at line {e.lineno}: {e.msg}. Nothing was started.")
 
 
 def main():
     text = fetch_links_text() if LINKS_URL else ""
     if is_script(text):                                    # a download script: it runs on Modal, not here
+        check_script(text)
         stem = "script_" + hashlib.sha1(text.encode()).hexdigest()[:8]
         links = [{"name": stem + ".py", "stem": stem, "url": "", "script": text}]
     else:
@@ -217,21 +231,15 @@ def main():
         print(f"A run is already active: added {len(items)} video(s) to its queue.")
         return
 
-    job = pathlib.Path("modal_job.json")
-    job.write_text(json.dumps({"items": items}))
-    args = ["--jobfile", str(job), "--crf", CRF, "--maxrate", MAXRATE, "--bufsize", BUFSIZE,
-            "--scale", SCALE, "--preset", PRESET, "--target-kbps", TARGET_KBPS,
-            "--test-crfs", TEST_CRFS, "--limit", LIMIT, "--grace", QUEUE_GRACE, "--fresh"]
-    if SKIP_TEST:
-        args.append("--skip-test")
-    if ENGLISH_AUDIO_ONLY:
-        args.append("--english-only")
-    if not ENCODED_DATES:
-        args.append("--no-encoded-dates")
-    subprocess.run([sys.executable, "-m", "modal", "run", "--detach", "encode.py", *args], check=True)
-    put_bytes(f"{time.time():.0f} | running".encode(), "/" + HEARTBEAT)
-    print("Started detached.")
-
+    cfg = {"crf": CRF, "preset": PRESET, "maxrate": MAXRATE, "bufsize": BUFSIZE, "scale": SCALE,
+           "threads": 8, "english_only": ENGLISH_AUDIO_ONLY}
+    opts = {"limit": int(LIMIT), "skip_test": SKIP_TEST, "target_kbps": int(TARGET_KBPS), "test_crfs": TEST_CRFS,
+            "clip": 10, "step": 60, "maxs": 240, "grace": int(QUEUE_GRACE), "encoded_dates": ENCODED_DATES,
+            "fresh": True}
+    subprocess.run([sys.executable, "-m", "modal", "deploy", "encode.py"], check=True)
+    call = modal.Function.from_name("encode-batch", "pipeline").spawn(items, cfg, opts)
+    put_bytes(call.object_id.encode(), "/" + CALL_FILE)
+    print(f"Started on Modal: {call.object_id}")
 
 if __name__ == "__main__":
     main()
