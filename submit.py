@@ -42,6 +42,7 @@ TEST_CRFS = env("TEST_CRFS", "19,22,25")
 ENCODED_DATES = flag("ENCODED_DATES", True)
 PREFER_SERVER_NAME = flag("PREFER_SERVER_NAME", True)
 QUEUE_GRACE = env("QUEUE_GRACE", "120")
+ENGLISH_AUDIO_ONLY = flag("ENGLISH_AUDIO_ONLY", False)
 
 EXTS = {".mp4", ".mov", ".avi", ".mkv", ".flv", ".wmv", ".webm", ".mpeg", ".mpg"}
 HEARTBEAT = "status_batch/_heartbeat.txt"
@@ -66,9 +67,17 @@ def looks_like_links(text):
     return not text.lstrip().startswith("<") and re.search(r"https?://", text) is not None
 
 
+def is_script(text):
+    return re.search(r"(?m)^(import|from)\s+\w+", text) is not None
+
+
+def usable(text):
+    return looks_like_links(text) or (not text.lstrip().startswith("<") and is_script(text))
+
+
 def browser_download(url):
     """For download pages built with JavaScript: open the page and press its Download button."""
-    subprocess.run([sys.executable, "-m", "playwright", "install", "chromium"], check=True)
+    subprocess.run([sys.executable, "-m", "playwright", "install", "--with-deps", "chromium"], check=True)
     from playwright.sync_api import sync_playwright
     with sync_playwright() as pw:
         browser = pw.chromium.launch()
@@ -87,17 +96,24 @@ def fetch_links_text():
     req = urllib.request.Request(LINKS_URL, headers={"User-Agent": "Mozilla/5.0"})
     with urllib.request.urlopen(req, timeout=60) as resp:
         text = resp.read().decode("utf-8-sig", "replace")
-    if not looks_like_links(text):
+    if not usable(text):                                   # a download page: try its download link first
+        hrefs = re.findall(r"""href=["']([^"']+)["']""", text)
+        pick = [h for h in hrefs if ".txt" in h.lower() or "download" in h.lower()]
+        if pick:
+            req = urllib.request.Request(urllib.parse.urljoin(LINKS_URL, pick[0]), headers={"User-Agent": "Mozilla/5.0"})
+            with urllib.request.urlopen(req, timeout=60) as resp:
+                text = resp.read().decode("utf-8-sig", "replace")
+    if not usable(text):
         text = browser_download(LINKS_URL)
-    if not looks_like_links(text):
+    if not usable(text):
         sys.exit("That URL did not give a list of links. Use a direct link to the .txt file.")
     return text
 
 
-def read_links():
+def read_links(text):
     """Name on one line and link on the next, 'Name | link', or a bare link. # = comment."""
     out, pending = [], ""
-    for raw in fetch_links_text().splitlines():
+    for raw in text.splitlines():
         line = raw.strip()
         if not line or line.startswith("#"):
             continue
@@ -182,7 +198,12 @@ def is_running():
 
 
 def main():
-    links = finalize_names(read_links()) if LINKS_URL else []
+    text = fetch_links_text() if LINKS_URL else ""
+    if is_script(text):                                    # a download script: it runs on Modal, not here
+        stem = "script_" + hashlib.sha1(text.encode()).hexdigest()[:8]
+        links = [{"name": stem + ".py", "stem": stem, "url": "", "script": text}]
+    else:
+        links = finalize_names(read_links(text))
     tags = [t.strip() for t in TAGS.split(",") if t.strip()]
     extra = finalize_names(volume_items(tags), taken={r["stem"] for r in links}) if tags else []
     items = links + extra
@@ -203,9 +224,11 @@ def main():
             "--test-crfs", TEST_CRFS, "--limit", LIMIT, "--grace", QUEUE_GRACE, "--fresh"]
     if SKIP_TEST:
         args.append("--skip-test")
+    if ENGLISH_AUDIO_ONLY:
+        args.append("--english-only")
     if not ENCODED_DATES:
         args.append("--no-encoded-dates")
-    subprocess.run(["modal", "run", "--detach", "encode.py", *args], check=True)
+    subprocess.run([sys.executable, "-m", "modal", "run", "--detach", "encode.py", *args], check=True)
     put_bytes(f"{time.time():.0f} | running".encode(), "/" + HEARTBEAT)
     print("Started detached.")
 

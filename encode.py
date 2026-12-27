@@ -1,10 +1,12 @@
-import modal, subprocess, pathlib, time, os, re, math, shutil, json
+import ast, modal, subprocess, pathlib, time, os, re, math, shutil, json, threading, sys
+from concurrent.futures import ThreadPoolExecutor
 
 app = modal.App("encode-batch")
 vol = modal.Volume.from_name("videos")
 image = modal.Image.debian_slim().apt_install("ffmpeg", "curl").pip_install("gdown")
 
 EXTS = {".mp4", ".mov", ".avi", ".mkv", ".flv", ".wmv", ".webm", ".mpeg", ".mpg"}
+SAVE_LOCK = threading.Lock()      # parallel downloads must not pick the same file name
 DATA = pathlib.Path(os.environ.get("MODAL_DATA_ROOT", "/data"))    # where the Volume is mounted
 MIN_BYTES = 1_000_000                                               # a smaller download is an error page, not a video
 
@@ -57,7 +59,7 @@ def fetch_file(item, data, commit=lambda: None):
         return {"file": name, "name": name, "stem": stem, "status": "already on the volume", "mb": round(dst.stat().st_size / 1e6)}
     if not url:
         raise RuntimeError("not in /in and no link given")
-    tdir = pathlib.Path("/tmp") / f"dl_{os.getpid()}"; tdir.mkdir(parents=True, exist_ok=True)
+    tdir = pathlib.Path("/tmp") / f"dl_{os.getpid()}_{threading.get_ident()}"; tdir.mkdir(parents=True, exist_ok=True)
     part, headers, errf = tdir / "video.part", tdir / "headers.txt", tdir / "err.txt"
     m = re.search(r"(?:/d/|[?&]id=)([-\w]{20,})", url)
     if "google.com" in url and m:
@@ -101,11 +103,12 @@ def fetch_file(item, data, commit=lambda: None):
                 remote = pathlib.Path(remote).name.strip()
                 if remote and pathlib.Path(remote).suffix.lower() in EXTS:
                     actual = re.sub(r"[\\/]", "_", remote)
-            final_dst = data / "in" / actual
-            if final_dst.exists() and final_dst != dst:
-                final_dst = final_dst.with_name(f"{final_dst.stem}_{int(time.time() * 1000)}{final_dst.suffix}")
-            vpart = final_dst.with_name(final_dst.name + ".part")
-            shutil.copyfile(part, vpart); vpart.rename(final_dst)
+            with SAVE_LOCK:
+                final_dst = data / "in" / actual
+                if final_dst.exists() and final_dst != dst:
+                    final_dst = final_dst.with_name(f"{final_dst.stem}_{int(time.time() * 1000)}{final_dst.suffix}")
+                vpart = final_dst.with_name(final_dst.name + ".part")
+                shutil.copyfile(part, vpart); vpart.rename(final_dst)
             return {"file": final_dst.name, "name": final_dst.name, "stem": final_dst.stem, "status": "downloaded",
                     "mb": round(final_dst.stat().st_size / 1e6), "seconds": round(time.time() - t0)}
         except Exception as e:
@@ -129,6 +132,10 @@ def encode_core(src, cfg, data, commit=lambda: None):
     cmd = ["ffmpeg", "-nostdin", "-y", "-hide_banner", "-loglevel", "info", "-stats", "-i", str(src), "-c:v", "libx265"]
     if cfg.get("preset"): cmd += ["-preset", cfg["preset"]]
     cmd += ["-map", "0", "-crf", str(cfg["crf"])]
+    if cfg.get("english_only"):
+        drop = non_english_audio(src)
+        for i in drop: cmd += ["-map", f"-0:{i}"]
+        plog(data, f"AUDIO {f.name} | " + (f"dropping {len(drop)} non-English track(s)" if drop else "nothing dropped"))
     if cfg.get("maxrate"): cmd += ["-maxrate", cfg["maxrate"], "-bufsize", cfg["bufsize"]]
     cmd += ["-scodec", "copy", "-vf", f"scale={cfg['scale']}", "-threads", str(cfg.get("threads", 8)), str(tmp)]
     logf = logs / f"{stem}.log"                                     # the FULL ffmpeg output of this video
@@ -268,10 +275,71 @@ def run_crf_test(name, cfg, opts, data, logfile):
     return final, "\n".join(rows)
 
 
+SCRIPT_LOCK = threading.Lock()
+
+def use_modal_paths(code, work):
+    """Ignore the script's Kaggle / Colab saving settings: every save goes to `work` on Modal."""
+    ours = {"LOCAL_DIR": str(work) + "/", "CREDS_FILE": str(work / "ftp_creds.txt"), "FOLDERS": {}}
+    class Paths(ast.NodeTransformer):
+        def visit_Constant(self, node):
+            if isinstance(node.value, str):
+                m = re.match(r"^/(kaggle/working|content(/drive/(MyDrive|Shareddrives))?)(?=/|$)", node.value)
+                if m: return ast.Constant(str(work) + node.value[m.end():])
+            return node
+    tree = Paths().visit(ast.parse(code))
+    for node in tree.body:
+        if isinstance(node, ast.Assign):
+            for t in node.targets:
+                if isinstance(t, ast.Name) and t.id in ours: node.value = ast.parse(repr(ours[t.id]), mode="eval").body
+    return ast.unparse(ast.fix_missing_locations(tree))
+
+def run_script(item, data, commit=lambda: None):
+    """Run a download script, then move every video it saved into /in. Returns one queue item per video."""
+    with SCRIPT_LOCK:
+        work = pathlib.Path("/tmp/script_dl") / item["stem"]; work.mkdir(parents=True, exist_ok=True)
+        path = pathlib.Path("/tmp") / item["name"]; path.write_text(use_modal_paths(item["script"], work))
+        logf = data / "logs_batch" / f"{item['stem']}.log"; logf.parent.mkdir(parents=True, exist_ok=True)
+        with open(logf, "a") as lf:
+            proc = subprocess.Popen([sys.executable, "-u", str(path)], cwd=str(work), stdout=lf, stderr=subprocess.STDOUT)
+            last = 0.0
+            while proc.poll() is None:
+                time.sleep(2)
+                if time.time() - last > 30:
+                    last = time.time()
+                    mb = sum(p.stat().st_size for p in work.rglob("*") if p.is_file()) / 1e6
+                    write_status(data, item["stem"], f"script downloading | {mb:.0f} MB"); commit()
+        if proc.returncode != 0:
+            raise RuntimeError("script failed: " + logf.read_text(errors="replace")[-250:])
+        found = sorted((p for p in work.rglob("*") if p.is_file() and p.suffix.lower() in EXTS),
+                       key=lambda p: natkey(p.name))
+        if not found: raise RuntimeError("the script saved no video files")
+        (data / "in").mkdir(parents=True, exist_ok=True)
+        out = []
+        for p in found:
+            dst = data / "in" / p.name; part = dst.with_name(dst.name + ".part")
+            shutil.copy2(p, part); part.replace(dst); p.unlink()
+            out.append({"name": dst.name, "stem": dst.stem, "url": "", "downloaded": True})
+        return out
+
+
+def non_english_audio(src):
+    """Stream numbers of the audio tracks to drop. Nothing is dropped if no track is marked English."""
+    info = json.loads(subprocess.check_output(["ffprobe", "-v", "error", "-select_streams", "a", "-show_entries",
+                      "stream=index:stream_tags=language,title", "-of", "json", str(src)]))
+    drop, english = [], 0
+    for st in info.get("streams", []):
+        tags = st.get("tags", {}); lang = tags.get("language", "").lower()
+        if lang.split("-")[0] in ("eng", "en", "english") or (lang in ("", "und") and "english" in tags.get("title", "").lower()):
+            english += 1
+        else:
+            drop.append(st["index"])
+    return drop if english else []
+
+
 # ---------------------------------------------------------------- the ONE Modal container
 @app.function(image=image, cpu=8, memory=8192, volumes={"/data": vol}, timeout=24 * 3600)
 def pipeline(items: list, cfg: dict, opts: dict):
-    """Queue worker: for each video in order: download -> CRF (test once per series / per movie) -> encode.
+    """Queue worker: download every queued video first, then for each in order: CRF (test once per series / per movie) -> encode.
     Videos added from Colab while it runs (Volume folder /queue) join the end of the queue; nothing already running is touched."""
     from collections import deque
     data = DATA
@@ -285,8 +353,10 @@ def pipeline(items: list, cfg: dict, opts: dict):
         for d in ("queue", "queue_done"):
             if (data / d).exists(): shutil.rmtree(data / d, ignore_errors=True)
         (data / "series_crf.json").unlink(missing_ok=True)
+    commit_lock, names_lock = threading.Lock(), threading.Lock()
     def commit():
-        beat(data, "running"); vol.commit()
+        with commit_lock:
+            beat(data, "running"); vol.commit()
     def load(p, default):
         try: return json.loads(p.read_text())
         except Exception: return default
@@ -352,23 +422,42 @@ def pipeline(items: list, cfg: dict, opts: dict):
         if key: series_crf[key] = picked; (data / "series_crf.json").write_text(json.dumps(series_crf, indent=2))
         return str(picked)
 
-    def process(it):
-        pending_err = ""
+    def download(it):
+        """Returns the list of videos that are now ready (a script can give several)."""
+        err = ""
         for attempt in range(3):
             try:
                 write_status(data, it["stem"], "downloading"); commit()
-                res = fetch_file(it, data, commit); pending_err = ""
+                if it.get("script"):
+                    got = [g for g in run_script(it, data, commit) if not (out_dir / f"{g['stem']}.mkv").exists()]
+                    for g in got: write_status(data, g["stem"], "downloaded, waiting to encode")
+                    write_status(data, it["stem"], f"done | script gave {len(got)} video(s) to encode"); commit()
+                    return got
+                res = fetch_file(it, data, commit)
                 break
             except Exception as e:
-                pending_err = str(e)[-250:]; plog(data, f"DOWNLOAD FAILED (try {attempt + 1}/3) {it['name']} | {pending_err}")
+                err = str(e)[-250:]; plog(data, f"DOWNLOAD FAILED (try {attempt + 1}/3) {it['name']} | {err}")
                 if attempt < 2: time.sleep(30)
-        if pending_err:
-            write_status(data, it["stem"], "FAILED " + pending_err); bad.append(it["name"]); commit(); return
+        else:
+            write_status(data, it["stem"], "FAILED " + err); bad.append(it["name"]); commit(); return []
         it["name"], it["stem"] = res.get("name", it["name"]), res.get("stem", it["stem"])
         if it.get("auto_name") and it.get("url"):
-            url_names[it["url"]] = it["name"]; (data / "url_name_map.json").write_text(json.dumps(url_names, indent=2))
+            with names_lock:
+                url_names[it["url"]] = it["name"]; (data / "url_name_map.json").write_text(json.dumps(url_names, indent=2))
+        it["downloaded"] = True
         plog(data, f"DOWNLOAD {res['status']} | {it['name']} | {res.get('mb', '?')} MB")
         write_status(data, it["stem"], f"downloaded {res.get('mb', '?')} MB, waiting to encode"); commit()
+        return [it]
+
+    def download_all():
+        """Fetch everything still missing before the next encode starts. Failed links leave the queue."""
+        if all(it.get("downloaded") for it in todo): return
+        with ThreadPoolExecutor(max_workers=4) as pool:
+            ready = list(pool.map(lambda it: [it] if it.get("downloaded") else download(it), list(todo)))
+        todo.clear(); todo.extend(it for group in ready for it in group)
+        plog(data, f"DOWNLOADS DONE | {len(todo)} video(s) ready to encode")
+
+    def process(it):
         try:
             crf = choose_crf(it); crf_for[it["name"]] = crf
             (data / "crf_by_video.json").write_text(json.dumps(crf_for, indent=2))
@@ -387,7 +476,8 @@ def pipeline(items: list, cfg: dict, opts: dict):
             if time.time() - idle_since > grace: break           # nothing new for `grace` seconds: finish
             commit(); time.sleep(20); continue
         idle_since = None
-        process(todo.popleft())
+        download_all()
+        if todo: process(todo.popleft())
     dates = dates_core(processed, data, bool(opts.get("encoded_dates", True))) if processed else "none"
     summary = "\n".join([f"{len(done)} video(s) encoded in this run", f"encode/download failed ({len(bad)}): " + ", ".join(bad) if bad else "no failures",
                          f"CRF assignments: {len(crf_for)} video(s); see crf_by_video.json", f"dates file: {dates}"])
@@ -400,12 +490,12 @@ def pipeline(items: list, cfg: dict, opts: dict):
 def main(jobfile: str, crf: str = "20", preset: str = "", maxrate: str = "", bufsize: str = "", scale: str = "1280:720",
          skip_test: bool = False, target_kbps: int = 1180, test_crfs: str = "19,22,25",
          clip: int = 10, step: int = 60, maxs: int = 240, limit: int = 0, grace: int = 120,
-         encoded_dates: bool = True, fresh: bool = True):
+         encoded_dates: bool = True, fresh: bool = True, english_only: bool = False):
     job = json.loads(pathlib.Path(jobfile).read_text())
     items = job["items"]
     print(f"{len(items)} video(s) in {jobfile}")
     if not items: print("Nothing to do."); return
-    cfg = {"crf": crf, "preset": preset, "maxrate": maxrate, "bufsize": bufsize, "scale": scale, "threads": 8}
+    cfg = {"crf": crf, "preset": preset, "maxrate": maxrate, "bufsize": bufsize, "scale": scale, "threads": 8, "english_only": english_only}
     opts = {"limit": limit, "skip_test": skip_test, "target_kbps": target_kbps, "test_crfs": test_crfs,
             "clip": clip, "step": step, "maxs": maxs, "grace": grace, "encoded_dates": encoded_dates, "fresh": fresh}
     call = pipeline.spawn(items, cfg, opts)        # fire and forget: needs `modal run --detach`
