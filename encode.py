@@ -244,14 +244,6 @@ def dates_core(files, data, encoded_dates):
             df.write(f"{dst.name}\t{mtime}\n"); n += 1
     return f"{dates_file.name} ({n} entries)"
 
-def series_group(name):
-    """Detect S01E02 and 1x02 episode naming and return the normalized show title."""
-    stem = pathlib.Path(name).stem
-    m = re.match(r"^(.*?)[ ._-]*S\d{1,2}E\d{1,3}\b", stem, re.I)
-    if not m: m = re.match(r"^(.*?)[ ._-]*\d{1,2}x\d{1,3}\b", stem, re.I)
-    if not m: return None
-    return re.sub(r"[^a-z0-9]+", " ", m.group(1).lower()).strip() or None
-
 def run_crf_test(name, cfg, opts, data, logfile):
     """Encode samples of one video at a few CRFs, interpolate the CRF that hits the target, verify it, refine."""
     target = float(opts["target_kbps"])
@@ -339,7 +331,7 @@ def non_english_audio(src):
 # ---------------------------------------------------------------- the ONE Modal container
 @app.function(image=image, cpu=8, memory=8192, volumes={"/data": vol}, timeout=24 * 3600)
 def pipeline(items: list, cfg: dict, opts: dict):
-    """Queue worker: download every queued video first, then for each in order: CRF (test once per series / per movie) -> encode.
+    """Queue worker: download every queued video first, then for each in order: CRF (tested once per batch) -> encode.
     Videos added from Colab while it runs (Volume folder /queue) join the end of the queue; nothing already running is touched."""
     from collections import deque
     data = DATA
@@ -405,22 +397,23 @@ def pipeline(items: list, cfg: dict, opts: dict):
         name, stem = it["name"], it["stem"]
         if skip_test or not target:
             return str(crf_for.get(name, cfg["crf"]))
-        show = series_group(name); key = f"SERIES: {show}" if show else None
-        if key and key in series_crf:
-            plog(data, f"CRF {series_crf[key]} reused for {name} (same series: {show})"); return str(series_crf[key])
-        label = key or f"MOVIE: {name}"
-        write_status(data, stem, f"testing CRF | {label}"); commit()
+        if "BATCH" in series_crf:                        # one CRF for the whole batch
+            plog(data, f"CRF {series_crf['BATCH']} reused for {name} (same batch)")
+            return str(series_crf["BATCH"])
+        write_status(data, stem, "testing CRF | BATCH"); commit()
         logfile = data / "logs_batch" / f"{stem}_crftest.log"; logfile.write_text("")
-        plog(data, f"CRF TEST START | {label}")
+        plog(data, f"CRF TEST START | BATCH (using {name})")
         try:
             picked, report = run_crf_test(name, cfg, opts, data, logfile)
-            plog(data, f"CRF TEST DONE | {label} -> CRF {picked:g}")
+            picked = str(picked)
+            series_crf["BATCH"] = picked
+            (data / "series_crf.json").write_text(json.dumps(series_crf, indent=2))
+            plog(data, f"CRF TEST DONE | BATCH -> CRF {picked}")
         except Exception as e:
             picked = str(cfg["crf"]); report = f"TEST FAILED: {str(e)[-300:]}\nUsing fallback CRF {picked}"
-            plog(data, f"CRF TEST FAILED | {label} | using CRF {picked} | {str(e)[-200:]}")
-        (out_dir / f"crf_test_{stem}.txt").write_text(f"{label}\n{report}")
-        if key: series_crf[key] = picked; (data / "series_crf.json").write_text(json.dumps(series_crf, indent=2))
-        return str(picked)
+            plog(data, f"CRF TEST FAILED | {name} | using CRF {picked} | {str(e)[-200:]}")
+        (out_dir / f"crf_test_{stem}.txt").write_text(f"BATCH (tested on {name})\n{report}")
+        return picked
 
     def download(it):
         """Returns the list of videos that are now ready (a script can give several)."""
